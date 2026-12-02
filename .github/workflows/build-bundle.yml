@@ -1,0 +1,63 @@
+# Builds one platform's bundle (packaging/build_bundle.py) and keeps it as this run's artifact.
+# Called once per platform by sync-upstream.yml: each platform is its own call so that "build only the
+# bundles a release still lacks" stays a literal string in the caller's if:, where a matrix value is not
+# available (a job-level if: may read needs, but not matrix).
+name: Build bundle
+
+on:
+  workflow_call:
+    inputs:
+      platform: { description: 'windows-x64, macos-arm64, linux-x64 or linux-arm64', type: string, required: true }
+      runner: { description: 'the runner label to build on', type: string, required: true }
+      python: { description: 'the Python version the upstream zips ship with', type: string, required: true }
+      ref: { description: 'the commit to build', type: string, required: true }
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    runs-on: ${{ inputs.runner }}
+    defaults:
+      run:
+        shell: bash   # PowerShell does not expand the zip's glob for gh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0   # the tags: git describe names the bundle
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ inputs.python }}
+      - run: python -m pip install -r requirements.txt pyinstaller
+      # after pip, which installs the prebuilt launcher: build_bundle.py refuses it (antivirus engines
+      # flag it); waf finds the runner's Visual Studio
+      - name: Build PyInstaller's bootloader on this PC
+        if: runner.os == 'Windows'
+        run: python packaging/build_bootloader.py
+      - run: python -m unittest discover tests
+      - run: python packaging/build_bundle.py
+      - name: Build the AppImage
+        if: runner.os == 'Linux'
+        run: python packaging/build_appimage.py
+      - name: AppImage starts mounted (as a player starts it) and keeps its engine copy between launches
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq fuse3
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/config"
+          img=$(ls dist/nx2android-*-linux-*.AppImage)
+          "./$img" -m porter profiles --json > "$RUNNER_TEMP/profiles.json"
+          python -c "import json, sys; n = len(json.load(open(sys.argv[1]))); assert n, 'no profiles'; print(n, 'profiles')" "$RUNNER_TEMP/profiles.json"
+          test -s "$XDG_CONFIG_HOME/nx2android/engine/KEY"
+          touch "$XDG_CONFIG_HOME/nx2android/engine/nxnative/marker"
+          "./$img" -m porter profiles --json > /dev/null
+          test -f "$XDG_CONFIG_HOME/nx2android/engine/nxnative/marker"   # the second launch, at another mount path, used the same copy
+          APPIMAGE_EXTRACT_AND_RUN=1 "./$img" -m porter profiles --json > /dev/null   # the fallback INSTALL.md gives for a PC without FUSE
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nx2android-${{ inputs.platform }}
+          path: |
+            dist/nx2android-*.zip
+            dist/nx2android-*.AppImage
+          if-no-files-found: error
+          retention-days: 7
