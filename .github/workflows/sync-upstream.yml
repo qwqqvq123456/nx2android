@@ -43,6 +43,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0   # the whole history: the merge and the tags git describe names the bundles after
+          # GITHUB_TOKEN may not push a change to .github/workflows/ files, and a sync carries
+          # upstream's own workflow edits: the push needs a token with the `workflow` scope.
+          token: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
       - name: Merge upstream, tag the result, decide whether to build
         id: sync
         env:
