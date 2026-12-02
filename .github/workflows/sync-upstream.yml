@@ -1,0 +1,148 @@
+# Keeps this fork level with shirai91/nx2android: every 8 hours it merges the upstream branch, builds the
+# same bundles the upstream release workflows build (Windows x64, macOS arm64, Linux x64/arm64 with
+# AppImages), publishes them as a release tagged v<upstream version>-sync-<date>-<sha>, and writes the
+# release notes from the commits the merge brought in (.github/scripts/changelog.py).
+#
+# The builds run here rather than in release-windows.yml / release-macos.yml / release-linux.yml: a
+# release created with GITHUB_TOKEN does not trigger workflows, and building first means a release is
+# only published once every platform succeeded. A tag left behind by a failed build is reused by the
+# next run (one tag per commit), so nothing ships broken and a failure recovers on its own.
+name: Sync upstream and release
+
+on:
+  schedule:
+    - cron: '0 */8 * * *'   # 00:00, 08:00 and 16:00 UTC
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: '重新构建并覆盖当前提交已有的发布（上游没有新提交时也能用）'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write   # a merge conflict opens an issue
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: shirai91/nx2android
+  UPSTREAM_BRANCH: main
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.sync.outputs.build }}
+      tag: ${{ steps.sync.outputs.tag }}
+      sha: ${{ steps.sync.outputs.sha }}
+      prev: ${{ steps.sync.outputs.prev }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # the whole history: the merge and the tags git describe names the bundles after
+      - name: Merge upstream, tag the result, decide whether to build
+        id: sync
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          FORCE: ${{ inputs.force_release || 'false' }}
+        run: bash .github/scripts/sync-upstream.sh
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.build == 'true'
+    strategy:
+      fail-fast: false   # a failure on one platform must not hide the others' results
+      matrix:
+        include:
+          - { platform: windows-x64, runner: windows-latest, python: '3.14' }
+          - { platform: macos-arm64, runner: macos-latest, python: '3.13' }
+          - { platform: linux-x64, runner: ubuntu-latest, python: '3.14' }
+          - { platform: linux-arm64, runner: ubuntu-24.04-arm, python: '3.14' }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash   # PowerShell does not expand the zip's glob for gh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+          fetch-depth: 0   # the tags: git describe names the bundle
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -r requirements.txt pyinstaller
+      # after pip, which installs the prebuilt launcher: build_bundle.py refuses it (antivirus engines
+      # flag it); waf finds the runner's Visual Studio
+      - name: Build PyInstaller's bootloader on this PC
+        if: runner.os == 'Windows'
+        run: python packaging/build_bootloader.py
+      - run: python -m unittest discover tests
+      - run: python packaging/build_bundle.py
+      - name: Build the AppImages
+        if: runner.os == 'Linux'
+        run: python packaging/build_appimage.py
+      - name: AppImage starts mounted (as a player starts it) and keeps its engine copy between launches
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq fuse3
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/config"
+          cpu=$([ "$(uname -m)" = aarch64 ] && echo arm64 || echo x64)
+          img=$(ls dist/nx2android-*-linux-"$cpu".AppImage)
+          "./$img" -m porter profiles --json > "$RUNNER_TEMP/profiles.json"
+          python -c "import json, sys; n = len(json.load(open(sys.argv[1]))); assert n, 'no profiles'; print(n, 'profiles')" "$RUNNER_TEMP/profiles.json"
+          test -s "$XDG_CONFIG_HOME/nx2android/engine/KEY"
+          touch "$XDG_CONFIG_HOME/nx2android/engine/nxnative/marker"
+          "./$img" -m porter profiles --json > /dev/null
+          test -f "$XDG_CONFIG_HOME/nx2android/engine/nxnative/marker"   # the second launch, at another mount path, used the same copy
+          APPIMAGE_EXTRACT_AND_RUN=1 "./$img" -m porter profiles --json > /dev/null   # the fallback INSTALL.md gives for a PC without FUSE
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nx2android-${{ matrix.platform }}
+          path: |
+            dist/nx2android-*.zip
+            dist/nx2android-*.AppImage
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [sync, build]
+    if: needs.sync.outputs.build == 'true' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Write the release notes
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python .github/scripts/changelog.py \
+            --prev '${{ needs.sync.outputs.prev }}' \
+            --head '${{ needs.sync.outputs.sha }}' \
+            --tag '${{ needs.sync.outputs.tag }}' \
+            --repo '${{ github.repository }}' \
+            --upstream '${{ env.UPSTREAM }}' \
+            --out notes.md
+          sed -n '1,12p' notes.md
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag='${{ needs.sync.outputs.tag }}'
+          title="nx2android $(echo "$tag" | sed -E 's/^(.+)-sync-([0-9]{8})-(.+)$/\1 · \2 · \3/')"
+          ls -l dist
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "$title" --notes-file notes.md
+          else
+            gh release create "$tag" --title "$title" --notes-file notes.md --verify-tag --latest
+          fi
+          gh release upload "$tag" dist/*.zip dist/*.AppImage --clobber
+          echo "### 已发布 [\`${tag}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${tag})" >>"$GITHUB_STEP_SUMMARY"
