@@ -77,6 +77,7 @@ def main():
     p.add_argument('--tag', required=True)
     p.add_argument('--repo', required=True, help='owner/name of the fork the release is published on')
     p.add_argument('--upstream', required=True, help='owner/name of the upstream repository')
+    p.add_argument('--assets-file', default='', help='the release\'s asset names, one per line')
     p.add_argument('--out', required=True)
     a = p.parse_args()
 
@@ -138,13 +139,24 @@ def main():
             lines.append(f'- …另有 {len(items) - MAX_PER_GROUP} 个提交，见上方完整对比')
         lines.append('')
 
-    lines += ['## 下载', '',
-              '| 平台 | 文件 |', '| --- | --- |',
-              '| Windows (x64) | `nx2android-*-windows-x64.zip` |',
-              '| macOS (Apple Silicon) | `nx2android-*-macos-arm64.zip` |',
-              '| Linux (x64) | `nx2android-*-linux-x64.zip` / `.AppImage` |',
-              '| Linux (arm64) | `nx2android-*-linux-arm64.zip` / `.AppImage` |', '',
-              f'由 [`sync-upstream.yml`](https://github.com/{a.repo}/blob/main/.github/workflows/sync-upstream.yml) 每 8 小时自动生成。', '']
+    assets = []
+    if a.assets_file and os.path.isfile(a.assets_file):
+        assets = [line.strip() for line in open(a.assets_file, encoding='utf-8') if line.strip()]
+    platforms = [('windows-x64.zip', 'Windows (x64)'), ('macos-arm64.zip', 'macOS (Apple Silicon)'),
+                 ('linux-x64.zip', 'Linux (x64)'), ('linux-x64.AppImage', 'Linux (x64) · AppImage'),
+                 ('linux-arm64.zip', 'Linux (arm64)'), ('linux-arm64.AppImage', 'Linux (arm64) · AppImage')]
+    table = []
+    for suffix, label in platforms:
+        name = next((f for f in assets if f.endswith(suffix)), '')
+        table.append(f'| {label} | ' + (f'`{name}`' if name else '本次未包含，下次运行自动补齐') + ' |')
+    missing = [label for suffix, label in platforms if not any(f.endswith(suffix) for f in assets)]
+
+    lines += ['## 下载', '', '| 平台 | 文件 |', '| --- | --- |', *table, '']
+    if missing:
+        lines += [f'> 本次缺 {"、".join(missing)}（多为 macOS runner 排队），已发布的其余平台可直接使用；'
+                  '下一次运行会补齐缺失的产物并更新本页。', '']
+    lines += [f'由 [`sync-upstream.yml`](https://github.com/{a.repo}/blob/main/.github/workflows/sync-upstream.yml) '
+              '每 8 小时自动生成。', '']
 
     with open(a.out, 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines))

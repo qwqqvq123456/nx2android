@@ -93,17 +93,38 @@ else
   prev="$before"
 fi
 
-# 6. build unless this commit already has a published release; FORCE rebuilds the one it has
+# 6. build what this commit's release does not have yet: one run is enough for all of them, and a
+#    platform a failed build left out (the macOS runner's capacity crunch) is the only one rebuilt later
+expected='windows-x64.zip macos-arm64.zip linux-x64.zip linux-x64.AppImage linux-arm64.zip linux-arm64.AppImage'
+missing=''
+out missing ''
 if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
+  draft=$(gh release view "$tag" --repo "$REPO" --json isDraft --jq '.isDraft' 2>/dev/null || echo false)
+  assets=$(gh release view "$tag" --repo "$REPO" --json assets --jq '.assets[].name' 2>/dev/null || true)
+  for want in $expected; do
+    case " ${assets} " in
+    *"${want}"*) ;;
+    *) missing="${missing:+${missing} }${want}" ;;
+    esac
+  done
   if [ "$FORCE" = true ]; then
-    echo "release ${tag} exists: rebuilding it (force)"
+    echo "release ${tag} exists: rebuilding every bundle (force)"
+    missing=''
+    out build true
+  elif [ "$draft" = true ]; then
+    echo "release ${tag} is still a draft (a publish failed): rebuilding so it can be published"
+    missing=''
+    out build true
+  elif [ -n "$missing" ]; then
+    echo "release ${tag} is missing ${missing}: building them"
     out build true
   else
-    echo "release ${tag} already published: nothing to do"
+    echo "release ${tag} already has every bundle: nothing to do"
   fi
 else
   out build true
 fi
+out missing "$missing"
 
 out tag "$tag"
 out sha "$after"

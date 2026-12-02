@@ -1,12 +1,16 @@
 # Keeps this fork level with shirai91/nx2android: every 8 hours it merges the upstream branch, builds the
-# same bundles the upstream release workflows build (Windows x64, macOS arm64, Linux x64/arm64 with
-# AppImages), publishes them as a release tagged v<upstream version>-sync-<date>-<sha>, and writes the
-# release notes from the commits the merge brought in (.github/scripts/changelog.py).
+# bundles the upstream release workflows build (Windows x64, macOS arm64, Linux x64/arm64 with AppImages),
+# publishes them as a release tagged v<upstream version>-sync-<date>-<sha>, and writes the release notes
+# from the commits the merge brought in (.github/scripts/changelog.py).
 #
 # The builds run here rather than in release-windows.yml / release-macos.yml / release-linux.yml: a
-# release created with GITHUB_TOKEN does not trigger workflows, and building first means a release is
-# only published once every platform succeeded. A tag left behind by a failed build is reused by the
-# next run (one tag per commit), so nothing ships broken and a failure recovers on its own.
+# release created with GITHUB_TOKEN does not trigger workflows, and building here means the release is
+# published with the bundles of the very commit it is tagged on.
+#
+# One tag per commit and an asset check in the sync job make every run idempotent: a platform whose
+# build failed (a macOS runner that never came up, say) leaves the release without that file, and the
+# next run rebuilds only the missing platform and adds it, instead of leaving the release half built
+# or blocking the other platforms behind it.
 name: Sync upstream and release
 
 on:
@@ -15,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       force_release:
-        description: '重新构建并覆盖当前提交已有的发布（上游没有新提交时也能用）'
+        description: '重建当前提交已有的发布（上游没有新提交时也能用）'
         type: boolean
         default: false
 
@@ -36,6 +40,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       build: ${{ steps.sync.outputs.build }}
+      missing: ${{ steps.sync.outputs.missing }}
       tag: ${{ steps.sync.outputs.tag }}
       sha: ${{ steps.sync.outputs.sha }}
       prev: ${{ steps.sync.outputs.prev }}
@@ -46,7 +51,7 @@ jobs:
           # GITHUB_TOKEN may not push a change to .github/workflows/ files, and a sync carries
           # upstream's own workflow edits: the push needs a token with the `workflow` scope.
           token: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
-      - name: Merge upstream, tag the result, decide whether to build
+      - name: Merge upstream, tag the result, decide what to build
         id: sync
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -56,13 +61,14 @@ jobs:
 
   build:
     needs: sync
-    if: needs.sync.outputs.build == 'true'
+    if: |
+      needs.sync.outputs.build == 'true' &&
+      (needs.sync.outputs.missing == '' || contains(needs.sync.outputs.missing, matrix.platform))
     strategy:
       fail-fast: false   # a failure on one platform must not hide the others' results
       matrix:
         include:
           - { platform: windows-x64, runner: windows-latest, python: '3.14' }
-          - { platform: macos-arm64, runner: macos-latest, python: '3.13' }
           - { platform: linux-x64, runner: ubuntu-latest, python: '3.14' }
           - { platform: linux-arm64, runner: ubuntu-24.04-arm, python: '3.14' }
     runs-on: ${{ matrix.runner }}
@@ -111,9 +117,38 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Its own job, so a macOS runner that never comes up (GitHub's capacity crunch on arm64) cannot take
+  # the Windows and Linux builds down with it: they publish, this one fills in on a later run.
+  macos:
+    needs: sync
+    if: |
+      needs.sync.outputs.build == 'true' &&
+      (needs.sync.outputs.missing == '' || contains(needs.sync.outputs.missing, 'macos-arm64'))
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - run: python -m pip install -r requirements.txt pyinstaller
+      - run: python -m unittest discover tests
+      - run: python packaging/build_bundle.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nx2android-macos-arm64
+          path: dist/nx2android-*-macos-*.zip
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
-    needs: [sync, build]
-    if: needs.sync.outputs.build == 'true' && needs.build.result == 'success'
+    needs: [sync, build, macos]
+    # always(): a missing macOS bundle still publishes the rest; the sync job re-adds it next run.
+    if: |
+      always() && needs.sync.outputs.build == 'true' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -123,6 +158,29 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Collect the bundles this run built
+        run: |
+          shopt -s nullglob
+          files=(dist/*.zip dist/*.AppImage)
+          [ ${#files[@]} -gt 0 ] || { echo "::error::this run built no bundle"; exit 1; }
+          printf '%s\n' "${files[@]}" | sed 's|^dist/|  |'
+      - name: Attach them to the release (draft until they are all on it)
+        id: attach
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag='${{ needs.sync.outputs.tag }}'
+          shopt -s nullglob
+          files=(dist/*.zip dist/*.AppImage)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber
+          else
+            gh release create "$tag" --title "nx2android ${tag}" --draft --verify-tag \
+              --notes "构建产物上传中…" >/dev/null
+            gh release upload "$tag" "${files[@]}" --clobber
+          fi
+          gh release view "$tag" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/assets.txt"
+          cat "$RUNNER_TEMP/assets.txt"
       - name: Write the release notes
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -133,19 +191,14 @@ jobs:
             --tag '${{ needs.sync.outputs.tag }}' \
             --repo '${{ github.repository }}' \
             --upstream '${{ env.UPSTREAM }}' \
+            --assets-file "$RUNNER_TEMP/assets.txt" \
             --out notes.md
-          sed -n '1,12p' notes.md
-      - name: Publish the release
+          sed -n '1,14p' notes.md
+      - name: Publish it
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           tag='${{ needs.sync.outputs.tag }}'
           title="nx2android $(echo "$tag" | sed -E 's/^(.+)-sync-([0-9]{8})-(.+)$/\1 · \2 · \3/')"
-          ls -l dist
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release edit "$tag" --title "$title" --notes-file notes.md
-          else
-            gh release create "$tag" --title "$title" --notes-file notes.md --verify-tag --latest
-          fi
-          gh release upload "$tag" dist/*.zip dist/*.AppImage --clobber
+          gh release edit "$tag" --title "$title" --notes-file notes.md --draft=false --latest
           echo "### 已发布 [\`${tag}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${tag})" >>"$GITHUB_STEP_SUMMARY"
