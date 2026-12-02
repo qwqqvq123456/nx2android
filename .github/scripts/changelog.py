@@ -103,7 +103,7 @@ def main():
               f'| 版本 | `{a.tag}` |',
               f'| 上游提交 | `{head_sha}` |',
               f'| 提交数 | {len(rows)} |',
-              f'| 构建时间 | {git("show", "-s", "--format=%cd", "--date=format:%Y-%m-%d %H:%M UTC", a.head).strip()} |',
+              f'| 上游提交时间 | {git("show", "-s", "--format=%cd", "--date=format:%Y-%m-%d %H:%M UTC", a.head).strip()} |',
               f'| 完整对比 | [查看 diff](https://github.com/{a.repo}/compare/{prev_sha}...{head_sha}) |' if prev_sha
               else f'| 完整对比 | [上游仓库](https://github.com/{a.upstream}) |', '']
 

@@ -13,6 +13,7 @@ BRANCH="${GITHUB_REF_NAME:-main}"
 export GH_TOKEN="${GH_TOKEN:-${GITHUB_TOKEN:?}}"
 
 out() { echo "$1=$2" >>"$GITHUB_OUTPUT"; }
+build=false
 out build false
 
 git config user.name "nx2android sync"
@@ -66,22 +67,11 @@ if [ "$before" != "$after" ]; then
 fi
 git push origin --tags >/dev/null 2>&1 || echo "::warning::could not mirror every upstream tag"
 
-# 4. one tag per commit: v<upstream version>-sync-<commit date>-<sha>, so a rerun reuses it
+# 4. one name per commit: v<upstream version>-sync-<commit date>-<sha>, so a rerun reuses it
 base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-sync-*' HEAD 2>/dev/null || echo "v0.0.0")
 stamp=$(git show -s --format=%cd --date=format:%Y%m%d HEAD)
 short=$(git rev-parse --short=7 HEAD)
 tag="${base}-sync-${stamp}-${short}"
-
-if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
-  echo "tag ${tag} already points at this commit"
-else
-  git tag -a "$tag" -m "nx2android ${tag}
-上游 ${UPSTREAM}@${after:0:7} 的自动构建。" HEAD
-  for i in 1 2 3; do
-    if git push origin "refs/tags/${tag}"; then break; fi
-    echo "tag push failed (attempt $i), retrying"; sleep 5
-  done
-fi
 
 # 5. the range the notes cover: everything since the last release of this fork
 prev_tag=$(gh api "repos/${REPO}/releases?per_page=30" --jq '.[].tag_name' 2>/dev/null \
@@ -110,21 +100,40 @@ if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
   if [ "$FORCE" = true ]; then
     echo "release ${tag} exists: rebuilding every bundle (force)"
     missing=''
+    build=true
     out build true
   elif [ "$draft" = true ]; then
     echo "release ${tag} is still a draft (a publish failed): rebuilding so it can be published"
     missing=''
+    build=true
     out build true
   elif [ -n "$missing" ]; then
     echo "release ${tag} is missing ${missing}: building them"
+    build=true
     out build true
   else
     echo "release ${tag} already has every bundle: nothing to do"
   fi
 else
+  build=true
   out build true
 fi
 out missing "$missing"
+
+# 7. tag only what is about to be built: the bundles are named by git describe, so the tag has to
+#    exist before the build, but a run that builds nothing must not leave a tag without a release
+if [ "$build" = true ]; then
+  if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+    echo "tag ${tag} already points at this commit"
+  else
+    git tag -a "$tag" -m "nx2android ${tag}
+上游 ${UPSTREAM}@${after:0:7} 的自动构建。" HEAD
+    for i in 1 2 3; do
+      if git push origin "refs/tags/${tag}"; then break; fi
+      echo "tag push failed (attempt $i), retrying"; sleep 5
+    done
+  fi
+fi
 
 out tag "$tag"
 out sha "$after"
