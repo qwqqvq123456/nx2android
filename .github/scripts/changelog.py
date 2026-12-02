@@ -96,16 +96,20 @@ def main():
         by_type.setdefault(kind, []).append((sha[:7], desc, pr, author))
 
     lines = [f'# nx2android {a.tag}', '']
-    span = f'`{prev_sha}` → `{head_sha}`' if prev_sha else f'首次同步至 `{head_sha}`'
-    lines += [f'自动同步上游 [{a.upstream}](https://github.com/{a.upstream}) 并构建：{span}，'
-              f'共 **{len(rows)}** 个提交。', '',
-              '| 项目 | 内容 |', '| --- | --- |',
+    if rows:
+        span = f'`{prev_sha}` → `{head_sha}`' if prev_sha else f'首次同步至 `{head_sha}`'
+        lines += [f'自动同步上游 [{a.upstream}](https://github.com/{a.upstream}) 并构建：{span}，'
+                  f'共 **{len(rows)}** 个提交。', '']
+    else:
+        lines += [f'本次没有新的上游提交：上游 [{a.upstream}](https://github.com/{a.upstream}) 自上一版本以来'
+                  f'没有变化，或本版本由已同步的提交重新构建。当前对应上游 `{head_sha}`。', '']
+    lines += ['| 项目 | 内容 |', '| --- | --- |',
               f'| 版本 | `{a.tag}` |',
               f'| 上游提交 | `{head_sha}` |',
               f'| 提交数 | {len(rows)} |',
               f'| 上游提交时间 | {git("show", "-s", "--format=%cd", "--date=format:%Y-%m-%d %H:%M UTC", a.head).strip()} |',
-              f'| 完整对比 | [查看 diff](https://github.com/{a.repo}/compare/{prev_sha}...{head_sha}) |' if prev_sha
-              else f'| 完整对比 | [上游仓库](https://github.com/{a.upstream}) |', '']
+              f'| 完整对比 | [查看 diff](https://github.com/{a.repo}/compare/{prev_sha}...{head_sha}) |'
+              if prev_sha and prev_sha != head_sha else f'| 完整对比 | [上游仓库](https://github.com/{a.upstream}) |', '']
 
     tags = new_upstream_tags(a.prev, a.head)
     if tags:
@@ -123,7 +127,8 @@ def main():
                 body = body[:3000].rstrip() + '\n\n…（上游说明过长，已截断）'
             lines += [f'<details><summary>上游 {t} 的发布说明</summary>', '', body, '', '</details>', '']
 
-    lines += ['## 本版本变更', '']
+    if by_type:
+        lines += ['## 本版本变更', '']
     order = [k for k, _ in GROUPS] + ['other']
     labels = dict(GROUPS); labels.update({OTHER[0]: OTHER[1]})
     for kind in order:

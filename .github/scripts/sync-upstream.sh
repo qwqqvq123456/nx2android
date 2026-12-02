@@ -80,7 +80,16 @@ prev=""
 if [ -n "$prev_tag" ] && git rev-parse -q --verify "refs/tags/${prev_tag}^{commit}" >/dev/null; then
   prev=$(git rev-parse "refs/tags/${prev_tag}^{commit}")
 else
+  # the first release of this fork: cover everything it gained from upstream since .github/sync-baseline,
+  # the commit it stood at before this pipeline existed
   prev="$before"
+  if [ -f .github/sync-baseline ]; then
+    base_commit=$(head -1 .github/sync-baseline | tr -d '[:space:]')
+    if [ -n "$base_commit" ] && git rev-parse -q --verify "${base_commit}^{commit}" >/dev/null \
+      && git merge-base --is-ancestor "$base_commit" "$after"; then
+      prev="$base_commit"
+    fi
+  fi
 fi
 
 # 6. build what this commit's release does not have yet: one run is enough for all of them, and a
